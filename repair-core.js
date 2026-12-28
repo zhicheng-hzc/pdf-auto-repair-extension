@@ -26,6 +26,13 @@
   function inflate(bytes) { return streamThrough(bytes, new DecompressionStream('deflate')); }
   function deflate(bytes) { return streamThrough(bytes, new CompressionStream('deflate')); }
 
+  // binStr 的逆操作：每个字符对应一个字节，用来原样写回从 PDF 里切出来的文本
+  function latin1Bytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xFF;
+    return out;
+  }
+
   function dvOf(bytes) { return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); }
 
   // ---------------- PDF 扫描 ----------------
@@ -183,6 +190,7 @@
       fonts.push({
         fontObjNum: num,
         baseFont,
+        fdObjNum: fdRef.num,
         ffObjNum: ffRef.num,
         ffGen: ff.gen,
         toUniObjNum: toUni ? toUni.num : null,
@@ -407,8 +415,9 @@
     return hi.toString(16).toUpperCase().padStart(4, '0') + lo.toString(16).toUpperCase().padStart(4, '0');
   }
 
-  function buildToUnicode(g2u) {
-    const entries = [...g2u.entries()].sort((a, b) => a[0] - b[0]);
+  // g2hex: gid -> UTF-16BE 十六进制串
+  function buildToUnicode(g2hex) {
+    const entries = [...g2hex.entries()].sort((a, b) => a[0] - b[0]);
     let out = '/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n' +
       '/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n' +
       '/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n' +
@@ -416,13 +425,55 @@
     for (let i = 0; i < entries.length; i += 100) {
       const chunk = entries.slice(i, i + 100);
       out += chunk.length + ' beginbfchar\n';
-      for (const [gid, u] of chunk) {
-        out += '<' + gid.toString(16).toUpperCase().padStart(4, '0') + '> <' + utf16Hex(u) + '>\n';
+      for (const [gid, hex] of chunk) {
+        out += '<' + gid.toString(16).toUpperCase().padStart(4, '0') + '> <' + hex + '>\n';
       }
       out += 'endbfchar\n';
     }
     out += 'endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n';
     return out;
+  }
+
+  // 检查一条映射的目标串：'ok' | 'bad'（长度不对或代理项不成对）| 'zero'（映射到 0000）
+  function utf16Status(dst) {
+    if (!dst || dst.length % 4 !== 0) return 'bad';
+    const units = [];
+    for (let k = 0; k < dst.length; k += 4) units.push(parseInt(dst.slice(k, k + 4), 16));
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u >= 0xD800 && u <= 0xDBFF) {
+        const nx = units[i + 1];
+        if (nx === undefined || nx < 0xDC00 || nx > 0xDFFF) return 'bad';
+        i++;
+      } else if (u >= 0xDC00 && u <= 0xDFFF) return 'bad';
+    }
+    return units.length === 1 && units[0] === 0 ? 'zero' : 'ok';
+  }
+
+  // 读出原 ToUnicode 中合法的条目（bfchar 与 bfrange），返回 gid -> UTF-16BE 十六进制串
+  function parseValidToUnicode(text) {
+    const map = new Map();
+    const add = (gid, dst) => { if (utf16Status(dst) === 'ok') map.set(gid, dst.toUpperCase()); };
+    for (const b of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+      for (const p of b[1].matchAll(/<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]*)>/g)) add(parseInt(p[1], 16), p[2]);
+    }
+    for (const b of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+      const re = /<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>\s*(?:<([0-9A-Fa-f]*)>|\[([^\]]*)\])/g;
+      for (const p of b[1].matchAll(re)) {
+        const lo = parseInt(p[1], 16);
+        const hi = parseInt(p[2], 16);
+        if (p[4] != null) {
+          [...p[4].matchAll(/<([0-9A-Fa-f]*)>/g)].forEach((d, i) => { if (lo + i <= hi) add(lo + i, d[1]); });
+        } else if (p[3].length >= 4) {
+          const head = p[3].slice(0, -4);
+          const last = parseInt(p[3].slice(-4), 16);
+          for (let g = lo; g <= hi && last + g - lo <= 0xFFFF; g++) {
+            add(g, head + (last + g - lo).toString(16).padStart(4, '0'));
+          }
+        }
+      }
+    }
+    return map;
   }
 
   function checkToUnicode(text) {
@@ -436,27 +487,38 @@
         const dst = p[2].toUpperCase();
         total++;
         if (!dst) continue;
-        if (dst.length % 4 !== 0) { bad++; continue; }
-        const units = [];
-        for (let k = 0; k < dst.length; k += 4) units.push(parseInt(dst.slice(k, k + 4), 16));
-        let ok = true;
-        for (let i = 0; i < units.length; i++) {
-          const u = units[i];
-          if (u >= 0xD800 && u <= 0xDBFF) {
-            const nx = units[i + 1];
-            if (nx === undefined || nx < 0xDC00 || nx > 0xDFFF) { ok = false; break; }
-            i++;
-          } else if (u >= 0xDC00 && u <= 0xDFFF) { ok = false; break; }
-        }
-        if (!ok) bad++;
-        else if (units.length === 1 && units[0] === 0) zero++;
+        const st = utf16Status(dst);
+        if (st === 'bad') bad++;
+        else if (st === 'zero') zero++;
       }
     }
     return { total, bad, zero, broken: bad > 0 || zero > 0 };
   }
 
   // ---------------- 增量更新 ----------------
-  async function appendIncremental(origBytes, origStr, maxObj, replacements) {
+  // 增量更新的 trailer 要带上原来的 /Info（标题、作者等）和 /ID，否则这些信息会丢。
+  // 只在 trailer 与交叉引用流的字典里找，取文件中最靠后的一份。
+  function inheritedTrailerEntries(origStr, scanned) {
+    const dicts = [];
+    for (const m of origStr.matchAll(/trailer\s*<<([\s\S]*?)startxref/g)) dicts.push({ pos: m.index, text: m[1] });
+    for (const o of scanned.objs.values()) {
+      if (o.range && /\/Type\s*\/XRef\b/.test(o.dictText)) dicts.push({ pos: o.range[0], text: o.dictText });
+    }
+    dicts.sort((a, b) => b.pos - a.pos);
+    const str = '(?:<[0-9A-Fa-f\\s]*>|\\((?:\\\\[\\s\\S]|[^\\\\()])*\\))';
+    const patterns = [/\/Info\s+\d+\s+\d+\s+R/, new RegExp('/ID\\s*\\[\\s*' + str + '\\s*' + str + '\\s*\\]')];
+    let out = '';
+    for (const re of patterns) {
+      for (const d of dicts) {
+        const m = re.exec(d.text);
+        if (m) { out += ' ' + m[0]; break; }
+      }
+    }
+    return out;
+  }
+
+  // replacements: { objNum, gen, data, length1 } 写成压缩流；{ objNum, gen, text } 原样写成普通对象
+  async function appendIncremental(origBytes, origStr, scanned, replacements) {
     const enc = new TextEncoder();
     const chunks = [];
     let offset = origBytes.length;
@@ -464,6 +526,11 @@
     if (!/\n$/.test(origStr)) push(enc.encode('\n'));
     const xref = [];
     for (const r of replacements) {
+      if (r.text != null) {
+        xref.push({ num: r.objNum, gen: r.gen || 0, off: offset });
+        push(latin1Bytes(`${r.objNum} ${r.gen || 0} obj\n${r.text.trim()}\nendobj\n`));
+        continue;
+      }
       const comp = await deflate(r.data);
       let dict = '<< /Filter /FlateDecode';
       if (r.length1 != null) dict += ' /Length1 ' + r.length1;
@@ -492,13 +559,14 @@
     const prev = sx.length ? +sx[sx.length - 1][1] : 0;
     const rm = [...origStr.matchAll(/\/Root\s+(\d+\s+\d+\s+R)/g)];
     const root = rm.length ? rm[rm.length - 1][1] : null;
-    let maxN = maxObj;
+    let maxN = scanned.maxObj;
     for (const e of xref) maxN = Math.max(maxN, e.num);
     let trailer = `trailer\n<< /Size ${maxN + 1}`;
     if (root) trailer += ` /Root ${root}`;
+    trailer += inheritedTrailerEntries(origStr, scanned);
     if (prev) trailer += ` /Prev ${prev}`;
     trailer += ` >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
-    push(enc.encode(xrefStr + trailer));
+    push(latin1Bytes(xrefStr + trailer));
     const out = new Uint8Array(offset);
     let p = 0;
     for (const c of [origBytes, ...chunks]) { out.set(c, p); p += c.length; }
@@ -539,32 +607,76 @@
     const { scanned, fonts } = await findFonts(bytes, s);
     const replacements = [];
     const actions = [];
+    const decoded = new Map();   // FontFile2 对象号 -> { raw, faces }，不是 TTC 则为 null
+    const embedded = new Map();  // FontFile2 对象号 -> Map(face 序号 -> 写入的对象号)
+    const descFace = new Map();  // FontDescriptor 对象号 -> 已选定的 face 序号
+    const doneToUni = new Set();
+    let nextObj = scanned.maxObj + 1;
     for (const f of fonts) {
-      const ffObj = scanned.objs.get(f.ffObjNum);
-      if (!ffObj || !ffObj.range) continue;
-      let raw;
-      try { raw = await getStreamData(bytes, ffObj); } catch (e) { continue; }
-      if (raw.length < 12 || String.fromCharCode(raw[0], raw[1], raw[2], raw[3]) !== 'ttcf') continue;
-      const faces = parseTTC(raw);
-      if (!faces || faces.length < 1) continue;
-      const pick = chooseFace(raw, faces, f.baseFont);
+      if (!decoded.has(f.ffObjNum)) {
+        let entry = null;
+        const ffObj = scanned.objs.get(f.ffObjNum);
+        if (ffObj && ffObj.range) {
+          try {
+            const data = await getStreamData(bytes, ffObj);
+            const parsed = parseTTC(data);
+            if (parsed) entry = { raw: data, faces: parsed };
+          } catch (e) { /* 解不开的流跳过 */ }
+        }
+        decoded.set(f.ffObjNum, entry);
+      }
+      const entry = decoded.get(f.ffObjNum);
+      if (!entry) continue;
+      const { raw, faces } = entry;
+      // 共用同一个 FontDescriptor 的字体只能指向同一个字体程序
+      const pick = descFace.has(f.fdObjNum) ? descFace.get(f.fdObjNum) : chooseFace(raw, faces, f.baseFont);
       const chosen = faces[pick];
-      const nm = faceName(raw, chosen);
-      const ttf = buildTTF(raw, chosen);
-      replacements.push({ objNum: f.ffObjNum, gen: f.ffGen, data: ttf, length1: ttf.length });
-      actions.push(`字体 ${f.baseFont}: FontFile2 是 TTC 集合（含 ${faces.length} 个字体：${faces.map((fa) => faceName(raw, fa).full || '?').join('、')}），已提取单一字体 "${nm.full || nm.ps || ('face' + pick)}" 重嵌为 ${ttf.length} 字节 TTF`);
-      if (f.toUniObjNum != null && f.cidToGidIdentity) {
+      if (!embedded.has(f.ffObjNum)) embedded.set(f.ffObjNum, new Map());
+      const written = embedded.get(f.ffObjNum);
+      if (!written.has(pick)) {
+        // 几个字体可能共用一份 TTC 却要用其中不同的 face：
+        // 第一个 face 写回原对象，其余的各写一个新对象
+        const first = written.size === 0;
+        const objNum = first ? f.ffObjNum : nextObj++;
+        written.set(pick, objNum);
+        const nm = faceName(raw, chosen);
+        const ttf = buildTTF(raw, chosen);
+        replacements.push({ objNum, gen: first ? f.ffGen : 0, data: ttf, length1: ttf.length });
+        actions.push(`字体 ${f.baseFont}: FontFile2 是 TTC 集合（含 ${faces.length} 个字体：${faces.map((fa) => faceName(raw, fa).full || '?').join('、')}），已提取单一字体 "${nm.full || nm.ps || ('face' + pick)}" 重嵌为 ${ttf.length} 字节 TTF`);
+      }
+      if (!descFace.has(f.fdObjNum)) {
+        descFace.set(f.fdObjNum, pick);
+        const target = written.get(pick);
+        if (target !== f.ffObjNum) {
+          const fd = scanned.objs.get(f.fdObjNum);
+          const text = fd.dictText.replace(/\/FontFile2\s+\d+\s+\d+\s+R/, `/FontFile2 ${target} 0 R`);
+          replacements.push({ objNum: f.fdObjNum, gen: fd.gen, text });
+        }
+      }
+      if (f.toUniObjNum != null && f.cidToGidIdentity && !doneToUni.has(f.toUniObjNum)) {
         const u2g = parseCmap(raw, chosen);
-        if (u2g && u2g.size) {
-          const g2u = reverseCmap(u2g);
-          const text = buildToUnicode(g2u);
-          replacements.push({ objNum: f.toUniObjNum, gen: f.toUniGen, data: new TextEncoder().encode(text), length1: null });
-          actions.push(`字体 ${f.baseFont}: 按字体 cmap 重写 ToUnicode 映射（${g2u.size} 个字形）`);
+        if (u2g.size) {
+          doneToUni.add(f.toUniObjNum);
+          const g2hex = new Map();
+          for (const [gid, u] of reverseCmap(u2g)) g2hex.set(gid, utf16Hex(u));
+          // 原表里合法的条目优先：伸缩括号等字形没有码位，cmap 里查不到；
+          // 同一字形对应多个码位时（如“一”U+4E00 与部首 U+2F00），也只有原表知道是哪个
+          let kept = 0;
+          const tuObj = scanned.objs.get(f.toUniObjNum);
+          if (tuObj && tuObj.range) {
+            try {
+              const old = parseValidToUnicode(binStr(await getStreamData(bytes, tuObj)));
+              for (const [gid, hex] of old) g2hex.set(gid, hex);
+              kept = old.size;
+            } catch (e) { /* 原表读不出来就只用 cmap */ }
+          }
+          replacements.push({ objNum: f.toUniObjNum, gen: f.toUniGen, data: latin1Bytes(buildToUnicode(g2hex)), length1: null });
+          actions.push(`字体 ${f.baseFont}: 按字体 cmap 重写 ToUnicode 映射（${g2hex.size} 个字形，其中保留原有合法映射 ${kept} 条）`);
         }
       }
     }
     if (!replacements.length) return { fixed: false, bytes: null, actions: [] };
-    const out = await appendIncremental(bytes, s, scanned.maxObj, replacements);
+    const out = await appendIncremental(bytes, s, scanned, replacements);
     return { fixed: true, bytes: out, actions };
   }
 
