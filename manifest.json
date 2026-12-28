@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "PDF 乱码修复器（WPS 字体嵌入修复）",
+  "version": "1.0.0",
+  "description": "修复 WPS 导出的 PDF 在 Edge 中数学符号显示为方框的问题：把 FontFile2 里不合规的 TTC 字体集合拆成单一字体并重建 ToUnicode，覆盖原文件后自动刷新。",
+  "permissions": ["tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "修复此 PDF 的乱码（检测到乱码时点击）",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
