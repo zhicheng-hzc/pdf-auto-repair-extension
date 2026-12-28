@@ -205,6 +205,36 @@ async function writeViaHandle(handle, data) {
   await w.close();
 }
 
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+async function handleBytes(handle) {
+  return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+}
+
+// 写回后重新读一次原地址，确认改到的确实是标签页里那个文件
+async function srcHasBytes(srcUrl, data) {
+  try {
+    const res = await fetch(srcUrl, { cache: 'no-store' });
+    return sameBytes(new Uint8Array(await res.arrayBuffer()), data);
+  } catch (e) { return false; }
+}
+
+// 不经用户确认的覆盖：目标现有内容必须就是当前 PDF（或已经是修复结果），否则不写。
+// 目录句柄只有名字、没有完整路径，只靠名字会找到别处同名文件夹里的同名文件。
+async function overwriteIfSame(handle, srcUrl, original, data) {
+  const current = await handleBytes(handle);
+  if (!sameBytes(current, original) && !sameBytes(current, data)) {
+    log('跳过同名文件 ' + handle.name + '：内容与当前 PDF 不一致');
+    return false;
+  }
+  await writeViaHandle(handle, data);
+  return srcHasBytes(srcUrl, data);
+}
+
 async function getDirs() {
   const arr = await idbGet('dirs');
   if (Array.isArray(arr)) return arr;
@@ -235,11 +265,11 @@ async function resolveUnderDir(dir, segs, fileName) {
   return null;
 }
 
-async function tryAutoOverwrite(srcUrl, data) {
+async function tryAutoOverwrite(srcUrl, original, data) {
   // 1) 之前记住的同路径文件句柄
   const fh = await idbGet('file:' + srcUrl);
   if (fh && await ensurePerm(fh)) {
-    try { await writeViaHandle(fh, data); return 'file-handle'; } catch (e) { /* fallthrough */ }
+    try { if (await overwriteIfSame(fh, srcUrl, original, data)) return 'file-handle'; } catch (e) { /* fallthrough */ }
   }
   // 2) 已授权的文件夹（可多个，含磁盘根）
   let segs = [];
@@ -250,8 +280,7 @@ async function tryAutoOverwrite(srcUrl, data) {
     const f = await resolveUnderDir(dir, segs, fileName);
     if (!f) continue;
     try {
-      if (await ensurePerm(f)) {
-        await writeViaHandle(f, data);
+      if (await ensurePerm(f) && await overwriteIfSame(f, srcUrl, original, data)) {
         await idbSet('file:' + srcUrl, f);
         return 'dir';
       }
@@ -272,12 +301,13 @@ async function pickerOptions(suggestedName, pickerId) {
   return opts;
 }
 
-async function overwriteOriginal(srcUrl, data) {
-  const via = await tryAutoOverwrite(srcUrl, data);
+async function overwriteOriginal(srcUrl, original, data) {
+  const via = await tryAutoOverwrite(srcUrl, original, data);
   if (via) return via;
   const fileName = decodeURIComponent(new URL(srcUrl).pathname.split('/').pop() || 'document.pdf');
   const fh = await window.showSaveFilePicker(await pickerOptions(fileName, 'pdf-repair-overwrite'));
   await writeViaHandle(fh, data);
+  if (!await srcHasBytes(srcUrl, data)) return 'other';
   await idbSet('file:' + srcUrl, fh);
   return 'picker';
 }
@@ -287,7 +317,12 @@ async function onRepairClick() {
     setBusy(true);
     const r = await doRepair();
     if (state.isFileUrl) {
-      const how = await overwriteOriginal(state.src, r.bytes);
+      const how = await overwriteOriginal(state.src, state.bytes, r.bytes);
+      if (how === 'other') {
+        log('已写入所选文件，但标签页里的 PDF 没有变化');
+        setStatus('修复版已写入您选择的文件，但当前打开的 PDF 内容没有变化，可能选的不是原文件。要覆盖原文件，请再点一次并选中它。', 'warn');
+        return;
+      }
       log('已写回原文件（方式：' + ({ dir: '授权文件夹自动覆盖', 'file-handle': '已记住的文件句柄自动覆盖', picker: '保存对话框确认覆盖' }[how] || how) + '）');
       if (state.tabId != null) {
         try { await chrome.tabs.reload(state.tabId); log('已刷新 PDF 标签页'); }
@@ -355,7 +390,6 @@ async function onSaveAsClick() {
     const r = await doRepair();
     const fh = await window.showSaveFilePicker(await pickerOptions(outputFileName(), 'pdf-repair-saveas'));
     await writeViaHandle(fh, r.bytes);
-    if (state.src) await idbSet('file:' + state.src, fh);
     log('已另存为：' + fh.name);
     setStatus('✔ 已保存：' + fh.name, 'ok');
   } catch (e) {
