@@ -12,8 +12,8 @@
 ## 背景
 
 用 WPS 文字（`WPS 文字` 菜单 → 导出 PDF）生成含公式的 PDF 后，用 Edge / Chrome 自带 PDF 阅读器打开，
-公式里的数学斜体字母（如 $\boldsymbol{a}, \boldsymbol{b}, \boldsymbol{c}$、$\mathbb{R}^{n}$ 中的 $n$、$\sigma_i$ 等）会显示为 **方框/缺字**，
-而 $\times$、$=$、$0$、$\Sigma$、$\mathbb{R}$ 等普通字符显示正常。同一文件在 VSCode（pdf.js）、poppler、WPS 等阅读器里却完全正常。
+公式里的数学斜体字母（如 $\boldsymbol{a}, \boldsymbol{b}, \boldsymbol{c}$、 $\mathbb{R}^{n}$ 中的 $n$、 $\sigma_i$ 等）会显示为 **方框/缺字**，
+而 $\times$、 $=$、 $0$、 $\Sigma$、 $\mathbb{R}$ 等普通字符显示正常。同一文件在 VSCode（pdf.js）、poppler、WPS 等阅读器里却完全正常。
 
 ### 根因
 
@@ -26,7 +26,7 @@ WPS 的 PDF 导出存在两处不合规的叠加缺陷：
 2. **ToUnicode 映射损坏**：数学斜体字母（码位 U+1D4xx–U+1D7xx，UTF-16 需用代理对）被 WPS 拆成了
    两个孤立的代理项条目（如 `<0723> <D835>`、`<073D> <DC5F>`），还有的映射到 `<0000>`。
    回退到系统字体后，渲染器只能依赖这份坏的 ToUnicode 找字符 → 找不到 → 方框。
-   而 $\times$、$=$、$0$、$\Sigma$、$\mathbb{R}$ 的 ToUnicode 是好的，所以它们还能显示。
+   而 $\times$、 $=$、 $0$、 $\Sigma$、 $\mathbb{R}$ 的 ToUnicode 是好的，所以它们还能显示。
 
 pdf.js / poppler 能直接读取 TTC 形式的嵌入字体，不看 ToUnicode，所以显示正常。
 
